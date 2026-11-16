@@ -227,8 +227,11 @@ Read-only transactions do not copy the graph; writes are applied to the live gra
 and recorded in an undo journal so rollback is proportional to the changes. A
 persistent database directory is exclusively locked while it is open, so a second
 process receives a clear error instead of corrupting the WAL. There is no
-shared-reader mode yet. See [`docs/MILESTONE-2.md`](docs/MILESTONE-2.md) for the
-on-disk format, crash windows, and current limitations.
+shared-reader mode yet. Before the first write of a transaction, the WAL is
+automatically checkpointed when it reaches 4 MiB or 10,000 committed transactions;
+adjust this with `Database::set_checkpoint_policy`. See
+[`docs/MILESTONE-2.md`](docs/MILESTONE-2.md) for the on-disk format, crash windows,
+and current limitations.
 
 The query language is also still an import/export format. A snapshot is a valid
 Graphite script:
@@ -305,16 +308,17 @@ Implemented:
 
 Deliberately not in this milestone:
 
-- Multi-process file locking, concurrency, MVCC, or configurable isolation
+- Concurrency, MVCC, shared-reader locking, or configurable isolation
 - Variable-length paths, `MERGE`, `OPTIONAL MATCH`, `UNWIND`, parameters
 - Multiple relationship types and richer expressions/functions
 - Constraints and unique indexes
-- A cost-based planner and an efficient on-disk storage engine
+- A cost-based planner and an incremental on-disk storage engine
 
 The transaction layer records inverse operations in an undo journal instead of
-copying the graph, but checkpoints still serialise the entire graph. Full
-checkpoints and WAL growth are the main performance limits to address next, along
-with savepoints and constraints. See
+copying the graph, and the WAL is checkpointed automatically at a configurable
+size or record count. Every checkpoint still serialises the entire graph
+synchronously, so incremental/online checkpointing is the main performance limit
+to address next, along with savepoints and constraints. See
 [`docs/MILESTONE-2.md`](docs/MILESTONE-2.md).
 
 ## License

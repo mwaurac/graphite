@@ -36,6 +36,9 @@ Milestone 2a adds:
 8. **Process locking.** An exclusive advisory lock on `<dir>/db.lock` is held for
    the lifetime of the database handle, so a second process cannot append to or
    recover the same directory concurrently.
+9. **Checkpoint policy.** Before the first write of a transaction, Graphite
+   checkpoints automatically when the WAL reaches 4 MiB or 10,000 records. The
+   limits are configurable with `CheckpointPolicy`.
 
 The language, graph model, and query results are unchanged.
 
@@ -124,6 +127,30 @@ Commit:
 
 If step 1 or 2 fails, the undo journal reverts the in-memory changes.
 
+### Automatic checkpoint policy
+
+A persistent database has a `CheckpointPolicy`:
+
+```rust
+use graphite::{CheckpointPolicy, Database};
+
+let mut db = Database::open("data/social")?;
+db.set_checkpoint_policy(CheckpointPolicy {
+    max_wal_bytes: 8 * 1024 * 1024,
+    max_wal_records: 20_000,
+});
+```
+
+Before the first write of a transaction, Graphite checkpoints if either limit has
+been reached. This is safe because no uncommitted writes are in the graph at that
+point. A transaction can therefore push the WAL past a limit by at most its own
+size. The default is 4 MiB or 10,000 records.
+
+Checkpoint errors are returned before the new transaction starts, so the caller
+does not receive a false success for a write that was never logged.
+
+### Checkpoint ordering
+
 Checkpoint:
 
 1. Write `snapshot.gql.tmp` with the new sequence.
@@ -138,7 +165,7 @@ The ordering makes the interesting crash windows safe:
 | Crash point | Recovery result |
 | --- | --- |
 | During WAL append | Partial record is ignored; transaction is lost as unacknowledged |
-| After WAL `fsync`, before in-memory install | Record is replayed; transaction survives |
+| After WAL `fsync`, before commit returns | Record is replayed; transaction survives |
 | During snapshot write | Old snapshot remains; WAL replays |
 | After snapshot rename, before WAL truncation | WAL records at or below snapshot sequence are skipped |
 | After WAL truncation | New snapshot is already durable |
@@ -181,6 +208,7 @@ silently running unprotected.
 - Committed nodes and relationships survive reopening.
 - Multiple transactions replay in order.
 - Snapshot plus later WAL records recover together.
+- The configured checkpoint policy compacts the WAL before the next write.
 - Writing after reopening a checkpointed database appends to the WAL correctly.
 - A torn WAL tail is ignored.
 - A corrupt WAL header is rejected.
@@ -202,11 +230,13 @@ These are deliberate cuts for this slice, not accidental omissions:
 
 ### Storage and performance
 
+- **The WAL can exceed its checkpoint threshold by one transaction.** Checkpoints
+  happen before the first write of a transaction, so a very large transaction can
+  overshoot the configured limit. Checkpointing is synchronous and blocks writes;
+  there is no background checkpoint thread or group commit.
 - **Full snapshot checkpoints.** Every checkpoint serialises the entire graph.
   Transactions are incremental, but a production design still needs incremental
   checkpoints or a log-structured store.
-- **The WAL grows until an explicit checkpoint or reopen.** There is no background
-  checkpoint policy, group commit, or WAL size limit.
 - **Exclusive advisory locking only.** The lock excludes concurrent readers as
   well as writers, and it relies on programs cooperating with the lock. There is
   no read-only or shared-lock mode yet.
@@ -252,8 +282,8 @@ These are deliberate cuts for this slice, not accidental omissions:
 
 In priority order:
 
-1. **Checkpoint policy** based on WAL bytes or commit count, with an online
-   incremental checkpoint that does not stall large writes.
+1. **Incremental, online checkpointing** so large graphs are not fully serialised
+   while writes are blocked.
 2. **Savepoints and statement-level error recovery** for long transactions.
 3. **Semantic analysis before mutation** to reject invalid label/property updates
    and bound-variable reuse up front.
@@ -271,6 +301,7 @@ In priority order:
 The Milestone 1 gap analysis listed statement atomicity, WAL durability, crash
 recovery, and a transaction API as the top four recommendations. This slice
 implements the single-process versions of all four, adds an exclusive directory
-lock so separate processes cannot corrupt the same WAL, and replaced whole-graph
-transaction copies with an undo journal. The remaining top gap is **online,
-incremental checkpointing**, followed by constraints and semantic validation.
+lock so separate processes cannot corrupt the same WAL, replaced whole-graph
+transaction copies with an undo journal, and added a WAL-size/record checkpoint
+policy. The remaining top gap is **incremental online checkpointing**, followed by
+constraints and semantic validation.
