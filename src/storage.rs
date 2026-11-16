@@ -27,6 +27,8 @@ pub struct Storage {
     directory: PathBuf,
     _lock: File,
     wal: File,
+    wal_bytes: u64,
+    wal_records: usize,
 }
 
 impl Storage {
@@ -112,16 +114,23 @@ impl Storage {
 
         // Appends must start at the end of the existing log, not at byte 0.
         wal.seek(SeekFrom::End(0)).map_err(wal_error)?;
+        let wal_bytes = wal.metadata().map_err(wal_error)?.len();
 
         Ok(Storage {
             directory: directory.to_path_buf(),
             _lock: lock,
             wal,
+            wal_bytes,
+            wal_records: 0,
         })
     }
 
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    pub fn should_checkpoint(&self, max_bytes: u64, max_records: usize) -> bool {
+        self.wal_bytes >= max_bytes || self.wal_records >= max_records
     }
 
     /// Append one durable transaction record.
@@ -141,6 +150,8 @@ impl Storage {
             .and_then(|_| self.wal.write_all(payload))
             .map_err(wal_error)?;
         self.wal.sync_all().map_err(wal_error)?;
+        self.wal_bytes += 20 + payload.len() as u64;
+        self.wal_records += 1;
         Ok(())
     }
 
@@ -155,6 +166,8 @@ impl Storage {
         self.wal.seek(SeekFrom::Start(0)).map_err(wal_error)?;
         self.wal.write_all(WAL_HEADER).map_err(wal_error)?;
         self.wal.sync_all().map_err(wal_error)?;
+        self.wal_bytes = WAL_HEADER.len() as u64;
+        self.wal_records = 0;
         Ok(())
     }
 }

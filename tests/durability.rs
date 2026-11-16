@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use graphite::{Database, Value};
+use graphite::{CheckpointPolicy, Database, Value};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -205,6 +205,38 @@ fn committed_deletes_survive_reopening() {
         let db = Database::open(&directory.0).unwrap();
         assert_eq!(db.graph().node_count(), 0);
         assert_eq!(db.graph().edge_count(), 0);
+    }
+}
+
+#[test]
+fn checkpoint_policy_compacts_before_the_next_write() {
+    let directory = TempDirectory::new();
+
+    {
+        let mut db = Database::open(&directory.0).unwrap();
+        db.set_checkpoint_policy(CheckpointPolicy {
+            max_wal_bytes: u64::MAX,
+            max_wal_records: 1,
+        });
+
+        db.execute(r#"CREATE (:A {name: "first"})"#).unwrap();
+        assert_eq!(db.last_sequence(), 1);
+        assert!(!directory.snapshot().exists());
+
+        db.execute(r#"CREATE (:B {name: "second"})"#).unwrap();
+        assert_eq!(db.last_sequence(), 2);
+
+        let snapshot = fs::read_to_string(directory.snapshot()).unwrap();
+        assert!(snapshot.contains("// graphite-snapshot seq=1"));
+        assert!(snapshot.contains("first"));
+        assert!(!snapshot.contains("second"));
+    }
+
+    {
+        let mut db = Database::open(&directory.0).unwrap();
+        assert_eq!(db.last_sequence(), 2);
+        assert_eq!(db.graph().node_count(), 2);
+        assert_eq!(scalar(&mut db, "MATCH (n) RETURN count(*)"), Value::Int(2));
     }
 }
 

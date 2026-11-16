@@ -141,6 +141,28 @@ impl QueryResult {
     }
 }
 
+/// Controls when a persistent database automatically checkpoints.
+///
+/// A checkpoint is attempted before the first write of a transaction when the
+/// WAL has reached either limit. A transaction can therefore push the WAL past a
+/// limit by at most one transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointPolicy {
+    /// Checkpoint when the WAL reaches this many bytes.
+    pub max_wal_bytes: u64,
+    /// Checkpoint when the WAL reaches this many committed transactions.
+    pub max_wal_records: usize,
+}
+
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        CheckpointPolicy {
+            max_wal_bytes: 4 * 1024 * 1024,
+            max_wal_records: 10_000,
+        }
+    }
+}
+
 /// A graph database instance.
 ///
 /// Created with [`Database::new`], it lives entirely in memory. Created with
@@ -151,6 +173,7 @@ pub struct Database {
     graph: Graph,
     storage: Option<Storage>,
     last_sequence: u64,
+    checkpoint_policy: CheckpointPolicy,
 }
 
 impl Default for Database {
@@ -165,6 +188,7 @@ impl Database {
             graph: Graph::new(),
             storage: None,
             last_sequence: 0,
+            checkpoint_policy: CheckpointPolicy::default(),
         }
     }
 
@@ -234,6 +258,14 @@ impl Database {
         self.last_sequence
     }
 
+    pub fn checkpoint_policy(&self) -> CheckpointPolicy {
+        self.checkpoint_policy
+    }
+
+    pub fn set_checkpoint_policy(&mut self, policy: CheckpointPolicy) {
+        self.checkpoint_policy = policy;
+    }
+
     /// Start a transaction. Changes are applied to the live graph and recorded
     /// in an undo journal; read-only transactions do not record anything.
     pub fn begin(&mut self) -> Transaction<'_> {
@@ -268,6 +300,26 @@ impl Database {
             let script = crate::serial::graph_to_script(&self.graph);
             let sequence = self.last_sequence;
             storage.checkpoint(sequence, &script)?;
+        }
+        Ok(())
+    }
+
+    /// Checkpoint before a write transaction if the WAL policy requires it.
+    ///
+    /// Callers must ensure the graph contains only committed state.
+    fn maybe_checkpoint(&mut self) -> Result<()> {
+        if self.graph.has_undo() {
+            return Ok(());
+        }
+
+        let should_checkpoint = self.storage.as_ref().is_some_and(|storage| {
+            storage.should_checkpoint(
+                self.checkpoint_policy.max_wal_bytes,
+                self.checkpoint_policy.max_wal_records,
+            )
+        });
+        if should_checkpoint {
+            self.checkpoint()?;
         }
         Ok(())
     }
@@ -1491,6 +1543,12 @@ impl<'a> Transaction<'a> {
 
         let writes = statements.iter().any(Statement::is_write);
         if writes {
+            if !self.db.graph.has_undo() {
+                if let Err(error) = self.db.maybe_checkpoint() {
+                    self.failed = true;
+                    return Err(error);
+                }
+            }
             self.db.graph.begin_undo();
         }
 
