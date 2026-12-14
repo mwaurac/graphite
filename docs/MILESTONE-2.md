@@ -39,6 +39,9 @@ Milestone 2a adds:
 9. **Checkpoint policy.** Before the first write of a transaction, Graphite
    checkpoints automatically when the WAL reaches 4 MiB or 10,000 records. The
    limits are configurable with `CheckpointPolicy`.
+10. **Savepoints.** A transaction can mark a point with `Transaction::savepoint`,
+    roll back to it with `rollback_to`, and continue. This also recovers a
+    transaction after a failed statement.
 
 The language, graph model, and query results are unchanged.
 
@@ -55,6 +58,20 @@ tx.execute(r#"CREATE (:Person {name: "Bob"})"#)?;
 tx.commit()?;
 ```
 
+A transaction can roll back only the work done after a savepoint:
+
+```rust
+let mut tx = db.begin();
+tx.execute(r#"CREATE (:Person {name: "Alice"})"#)?;
+let savepoint = tx.savepoint()?;
+
+tx.execute(r#"CREATE (:Person {name: "Discarded"})"#)?;
+tx.rollback_to(savepoint)?;
+
+tx.execute(r#"CREATE (:Person {name: "Bob"})"#)?;
+tx.commit()?;
+```
+
 - Writes are applied to the live graph and recorded in an **undo journal**.
   Read-only transactions record nothing and do not copy the graph.
 - `commit` appends one WAL record for the transaction and then discards the undo
@@ -62,9 +79,12 @@ tx.commit()?;
 - Dropping a transaction without committing rolls it back by replaying the undo
   journal in reverse. `rollback` does the same explicitly and consumes the
   transaction.
-- Any execution error aborts the transaction. This matches the common SQL
-  behaviour: a failed transaction must be rolled back rather than partially
-  committed.
+- `savepoint` records the current journal position, source list, and ID counters.
+  `rollback_to` reverts everything after that point and lets the transaction
+  continue. A savepoint is bound to the transaction that created it.
+- Any execution error aborts the transaction. An aborted transaction cannot be
+  committed, but it can be restored with `rollback_to` if the caller created a
+  savepoint before the failure; otherwise it must be rolled back.
 - `Database::execute` is a convenience wrapper that begins, executes, and commits
   one transaction. Multiple `;`-separated statements in one call are therefore
   all-or-nothing.
@@ -204,6 +224,10 @@ silently running unprotected.
 - A failed delete-and-create script restores the original graph.
 - Committed deletes survive reopening.
 - An aborted transaction cannot commit.
+- Rolling back to a savepoint discards later writes and restores property changes.
+- A failed statement can be recovered by rolling back to a savepoint.
+- Savepoints restore ID allocation and are bound to their transaction and position.
+- A savepoint rollback is reflected in the durable WAL after reopening.
 - Read-only transactions do not advance the sequence.
 - Committed nodes and relationships survive reopening.
 - Multiple transactions replay in order.
@@ -255,7 +279,9 @@ These are deliberate cuts for this slice, not accidental omissions:
 - **No isolation levels.** A transaction sees its own uncommitted writes because
   it operates on the live graph; other transactions cannot run concurrently
   because of the mutable borrow.
-- **Abort-on-first-error.** There are no savepoints.
+- **No automatic statement savepoints.** Savepoints are explicit. A failed
+  statement aborts the transaction unless the caller had already created a
+  savepoint and invokes `rollback_to`.
 - **No durability level configuration.** Every commit pays for `fsync`.
 - **No transaction timeout or deadlock handling.** Deadlocks cannot occur without
   concurrency, but the API has no policy for future locking.
@@ -284,14 +310,13 @@ In priority order:
 
 1. **Incremental, online checkpointing** so large graphs are not fully serialised
    while writes are blocked.
-2. **Savepoints and statement-level error recovery** for long transactions.
-3. **Semantic analysis before mutation** to reject invalid label/property updates
+2. **Semantic analysis before mutation** to reject invalid label/property updates
    and bound-variable reuse up front.
-4. **Constraints and unique indexes**, especially uniqueness on a chosen identity
+3. **Constraints and unique indexes**, especially uniqueness on a chosen identity
    property.
-5. **Parameterised queries**, then property indexes and `EXPLAIN`.
-6. **Snapshot checksums and format versioning**, then migration tests.
-7. **Read-only/shared locking, multi-process server mode, and MVCC** after the
+4. **Parameterised queries**, then property indexes and `EXPLAIN`.
+5. **Snapshot checksums and format versioning**, then migration tests.
+6. **Read-only/shared locking, multi-process server mode, and MVCC** after the
    single-node storage layer is efficient.
 
 ---
@@ -302,6 +327,7 @@ The Milestone 1 gap analysis listed statement atomicity, WAL durability, crash
 recovery, and a transaction API as the top four recommendations. This slice
 implements the single-process versions of all four, adds an exclusive directory
 lock so separate processes cannot corrupt the same WAL, replaced whole-graph
-transaction copies with an undo journal, and added a WAL-size/record checkpoint
-policy. The remaining top gap is **incremental online checkpointing**, followed by
-constraints and semantic validation.
+transaction copies with an undo journal, added a WAL-size/record checkpoint
+policy, and added intra-transaction savepoints. The remaining top gap is
+**incremental online checkpointing**, followed by constraints and semantic
+validation.

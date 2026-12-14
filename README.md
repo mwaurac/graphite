@@ -222,7 +222,22 @@ tx.execute(r#"CREATE (:Person {name: "Discarded"})"#)?;
 tx.rollback(); // nothing is written
 ```
 
-A transaction that hits an execution error is aborted and cannot be committed.
+A savepoint rolls back only the work after it; this is also how a transaction can
+recover from a failed statement instead of being rolled back entirely:
+
+```rust
+let mut tx = db.begin();
+tx.execute(r#"CREATE (:Person {name: "Alice"})"#)?;
+let savepoint = tx.savepoint()?;
+
+tx.execute(r#"CREATE (:Person {name: "Discarded"})"#)?;
+tx.rollback_to(savepoint)?;
+tx.execute(r#"CREATE (:Person {name: "Bob"})"#)?;
+tx.commit()?;
+```
+
+A transaction that hits an execution error is aborted and cannot be committed
+unless it is first rolled back to a savepoint created before the failure.
 Read-only transactions do not copy the graph; writes are applied to the live graph
 and recorded in an undo journal so rollback is proportional to the changes. A
 persistent database directory is exclusively locked while it is open, so a second
@@ -297,8 +312,8 @@ Implemented:
 - Filtering, property maps, aggregates, grouping, `DISTINCT`, `ORDER BY`,
   `SKIP`, `LIMIT`
 - REPL with multiline input, scripts, single-query execution, and library API
-- Atomic scripts, explicit commit/rollback transactions, and aborted-transaction
-  protection
+- Atomic scripts, explicit commit/rollback transactions, savepoints, and
+  aborted-transaction protection
 - A checksummed write-ahead log, atomic snapshot checkpoints, and torn-tail crash
   recovery
 - An exclusive process lock on each persistent database directory
@@ -315,11 +330,11 @@ Deliberately not in this milestone:
 - A cost-based planner and an incremental on-disk storage engine
 
 The transaction layer records inverse operations in an undo journal instead of
-copying the graph, and the WAL is checkpointed automatically at a configurable
-size or record count. Every checkpoint still serialises the entire graph
-synchronously, so incremental/online checkpointing is the main performance limit
-to address next, along with savepoints and constraints. See
-[`docs/MILESTONE-2.md`](docs/MILESTONE-2.md).
+copying the graph, supports intra-transaction savepoints, and checkpoints the WAL
+automatically at a configurable size or record count. Every checkpoint still
+serialises the entire graph synchronously, so incremental/online checkpointing is
+the main performance limit to address next, along with constraints and semantic
+validation. See [`docs/MILESTONE-2.md`](docs/MILESTONE-2.md).
 
 ## License
 
