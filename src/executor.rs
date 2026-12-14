@@ -1,16 +1,23 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::ast::{
     Assignment, BinaryOp, Direction, Expr, MatchAction, NodePattern, Pattern, RelChain, RelPattern,
     Return, Statement, UnaryOp,
 };
 use crate::error::{Error, Result};
-use crate::graph::{Edge, EdgeId, Graph, Node, NodeId};
+use crate::graph::{Edge, EdgeId, Graph, GraphSavepoint, Node, NodeId};
 use crate::parser::parse_program;
 use crate::storage::{self, Storage};
 use crate::value::Value;
+
+static NEXT_TRANSACTION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_transaction_id() -> u64 {
+    NEXT_TRANSACTION_ID.fetch_add(1, AtomicOrdering::Relaxed)
+}
 
 #[derive(Clone, Debug)]
 enum Binding {
@@ -271,6 +278,7 @@ impl Database {
     pub fn begin(&mut self) -> Transaction<'_> {
         Transaction {
             db: self,
+            id: next_transaction_id(),
             sources: Vec::new(),
             failed: false,
             finished: false,
@@ -1508,6 +1516,14 @@ impl Database {
     }
 }
 
+/// A marker that can roll a transaction back to an earlier point.
+#[derive(Clone, Copy, Debug)]
+pub struct Savepoint {
+    transaction: u64,
+    graph: GraphSavepoint,
+    sources: usize,
+}
+
 /// An explicit multi-statement transaction.
 ///
 /// Writes are applied to the live graph and recorded in an undo journal.
@@ -1515,6 +1531,7 @@ impl Database {
 /// the transaction or calling [`Transaction::rollback`] reverts its changes.
 pub struct Transaction<'a> {
     db: &'a mut Database,
+    id: u64,
     sources: Vec<String>,
     failed: bool,
     finished: bool,
@@ -1565,6 +1582,40 @@ impl<'a> Transaction<'a> {
                 Err(error)
             }
         }
+    }
+
+    /// Create a savepoint at the current transaction state.
+    ///
+    /// Savepoints cannot be created after the transaction has been aborted.
+    pub fn savepoint(&self) -> Result<Savepoint> {
+        if self.failed {
+            return Err(Error::new(
+                "cannot create a savepoint in an aborted transaction",
+            ));
+        }
+
+        Ok(Savepoint {
+            transaction: self.id,
+            graph: self.db.graph.savepoint(),
+            sources: self.sources.len(),
+        })
+    }
+
+    /// Revert changes made since `savepoint` and clear any abort state.
+    pub fn rollback_to(&mut self, savepoint: Savepoint) -> Result<()> {
+        if savepoint.transaction != self.id {
+            return Err(Error::new("savepoint belongs to a different transaction"));
+        }
+        if savepoint.sources > self.sources.len() {
+            return Err(Error::new(
+                "savepoint is no longer valid; it has already been rolled back",
+            ));
+        }
+
+        self.db.graph.rollback_to_savepoint(savepoint.graph)?;
+        self.sources.truncate(savepoint.sources);
+        self.failed = false;
+        Ok(())
     }
 
     /// Durably commit the transaction.

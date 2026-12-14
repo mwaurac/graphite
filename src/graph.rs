@@ -74,6 +74,15 @@ enum UndoEntry {
     RemovedNode(Node),
 }
 
+/// A marker in the undo journal, used to roll back part of a transaction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GraphSavepoint {
+    entries: usize,
+    next_node_id: NodeId,
+    next_edge_id: EdgeId,
+    journal_active: bool,
+}
+
 impl Graph {
     pub fn new() -> Self {
         Graph {
@@ -115,6 +124,45 @@ impl Graph {
 
     pub(crate) fn has_undo(&self) -> bool {
         self.journal.is_some()
+    }
+
+    pub(crate) fn savepoint(&self) -> GraphSavepoint {
+        GraphSavepoint {
+            entries: self
+                .journal
+                .as_ref()
+                .map_or(0, |journal| journal.entries.len()),
+            next_node_id: self.next_node_id,
+            next_edge_id: self.next_edge_id,
+            journal_active: self.journal.is_some(),
+        }
+    }
+
+    pub(crate) fn rollback_to_savepoint(&mut self, savepoint: GraphSavepoint) -> Result<()> {
+        if savepoint.journal_active {
+            let Some(journal) = self.journal.as_mut() else {
+                return Err(Error::new(
+                    "savepoint is no longer valid; it has already been rolled back",
+                ));
+            };
+            if savepoint.entries > journal.entries.len() {
+                return Err(Error::new(
+                    "savepoint is no longer valid; it has already been rolled back",
+                ));
+            }
+            let entries = journal.entries.split_off(savepoint.entries);
+            for entry in entries.into_iter().rev() {
+                self.revert(entry);
+            }
+        } else if let Some(journal) = self.journal.take() {
+            for entry in journal.entries.into_iter().rev() {
+                self.revert(entry);
+            }
+        }
+
+        self.next_node_id = savepoint.next_node_id;
+        self.next_edge_id = savepoint.next_edge_id;
+        Ok(())
     }
 
     fn record_undo(&mut self, entry: UndoEntry) {

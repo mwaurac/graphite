@@ -24,7 +24,7 @@ mod storage;
 pub mod value;
 
 pub use error::{Error, Result};
-pub use executor::{CheckpointPolicy, Database, QueryResult, Stats, Transaction};
+pub use executor::{CheckpointPolicy, Database, QueryResult, Savepoint, Stats, Transaction};
 pub use graph::{Edge, EdgeId, Graph, Node, NodeId};
 pub use serial::graph_to_script;
 pub use value::Value;

@@ -241,6 +241,151 @@ fn checkpoint_policy_compacts_before_the_next_write() {
 }
 
 #[test]
+fn savepoints_roll_back_part_of_a_transaction() {
+    let mut db = Database::new();
+    db.execute(r#"CREATE (:Person {name: "Alice"})"#).unwrap();
+
+    let mut transaction = db.begin();
+    transaction
+        .execute(r#"CREATE (:Person {name: "Bob"})"#)
+        .unwrap();
+    let savepoint = transaction.savepoint().unwrap();
+
+    transaction
+        .execute(r#"CREATE (:Person {name: "Carol"})"#)
+        .unwrap();
+    transaction
+        .execute("MATCH (n) SET n.touched = true")
+        .unwrap();
+    transaction.rollback_to(savepoint).unwrap();
+
+    transaction
+        .execute(r#"CREATE (:Person {name: "Dave"})"#)
+        .unwrap();
+    transaction.commit().unwrap();
+
+    assert_eq!(
+        scalar(&mut db, "MATCH (n:Person) RETURN count(*)"),
+        Value::Int(3)
+    );
+    assert_eq!(
+        scalar(
+            &mut db,
+            r#"MATCH (n:Person {name: "Carol"}) RETURN count(*)"#
+        ),
+        Value::Int(0)
+    );
+    assert_eq!(
+        scalar(&mut db, "MATCH (n) WHERE n.touched = true RETURN count(*)"),
+        Value::Int(0)
+    );
+}
+
+#[test]
+fn rollback_to_a_savepoint_recovers_from_an_aborted_statement() {
+    let mut db = Database::new();
+    let mut transaction = db.begin();
+
+    transaction.execute("CREATE (:A)").unwrap();
+    let savepoint = transaction.savepoint().unwrap();
+
+    assert!(transaction
+        .execute(r#"CREATE (a:B {name: "x"}), (a:B {name: "y"})"#)
+        .is_err());
+    assert!(transaction.is_failed());
+
+    transaction.rollback_to(savepoint).unwrap();
+    assert!(!transaction.is_failed());
+
+    transaction.execute("CREATE (:C)").unwrap();
+    transaction.commit().unwrap();
+
+    assert_eq!(db.graph().node_count(), 2);
+    assert_eq!(
+        scalar(&mut db, "MATCH (n:B) RETURN count(*)"),
+        Value::Int(0)
+    );
+}
+
+#[test]
+fn savepoints_restore_id_allocation() {
+    let mut db = Database::new();
+    let mut transaction = db.begin();
+
+    transaction.execute("CREATE (:A)").unwrap();
+    let savepoint = transaction.savepoint().unwrap();
+    transaction.execute("CREATE (:B)").unwrap();
+    transaction.rollback_to(savepoint).unwrap();
+
+    assert_eq!(
+        transaction
+            .execute("CREATE (c:C) RETURN id(c)")
+            .unwrap()
+            .remove(0)
+            .rows
+            .remove(0)
+            .remove(0),
+        Value::Int(2)
+    );
+    transaction.commit().unwrap();
+}
+
+#[test]
+fn savepoints_are_bound_to_their_transaction_and_position() {
+    let mut db = Database::new();
+
+    {
+        let transaction = db.begin();
+        let savepoint = transaction.savepoint().unwrap();
+        transaction.rollback();
+
+        let mut other = db.begin();
+        assert!(other.rollback_to(savepoint).is_err());
+        other.rollback();
+    }
+
+    let mut transaction = db.begin();
+    transaction.execute("CREATE (:A)").unwrap();
+    let first = transaction.savepoint().unwrap();
+    transaction.execute("CREATE (:B)").unwrap();
+    let second = transaction.savepoint().unwrap();
+    transaction.rollback_to(first).unwrap();
+    assert!(transaction.rollback_to(second).is_err());
+    transaction.rollback();
+}
+
+#[test]
+fn savepoint_rollback_is_reflected_in_the_wal() {
+    let directory = TempDirectory::new();
+
+    {
+        let mut db = Database::open(&directory.0).unwrap();
+        let mut transaction = db.begin();
+        transaction.execute("CREATE (:A)").unwrap();
+        let savepoint = transaction.savepoint().unwrap();
+        transaction.execute("CREATE (:B)").unwrap();
+        transaction.rollback_to(savepoint).unwrap();
+        transaction.execute("CREATE (:C)").unwrap();
+        transaction.commit().unwrap();
+
+        assert_eq!(db.graph().node_count(), 2);
+    }
+
+    {
+        let mut db = Database::open(&directory.0).unwrap();
+        assert_eq!(db.graph().node_count(), 2);
+        assert_eq!(
+            scalar(&mut db, "MATCH (n:B) RETURN count(*)"),
+            Value::Int(0)
+        );
+        assert_eq!(
+            scalar(&mut db, "MATCH (n:C) RETURN count(*)"),
+            Value::Int(1)
+        );
+    }
+}
+
+#[test]
 fn a_database_directory_is_locked_while_open() {
     let directory = TempDirectory::new();
     let db = Database::open(&directory.0).unwrap();
