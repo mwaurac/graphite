@@ -46,6 +46,7 @@ pub struct Graph {
     outgoing: HashMap<NodeId, BTreeSet<EdgeId>>,
     incoming: HashMap<NodeId, BTreeSet<EdgeId>>,
     journal: Option<UndoJournal>,
+    journal_generation: u64,
 }
 
 /// Inverse operations recorded while a transaction is active.
@@ -81,6 +82,7 @@ pub(crate) struct GraphSavepoint {
     next_node_id: NodeId,
     next_edge_id: EdgeId,
     journal_active: bool,
+    generation: u64,
 }
 
 impl Graph {
@@ -96,6 +98,7 @@ impl Graph {
     /// are not supported; the first call wins.
     pub(crate) fn begin_undo(&mut self) {
         if self.journal.is_none() {
+            self.journal_generation = self.journal_generation.wrapping_add(1);
             self.journal = Some(UndoJournal {
                 entries: Vec::new(),
                 next_node_id: self.next_node_id,
@@ -135,11 +138,17 @@ impl Graph {
             next_node_id: self.next_node_id,
             next_edge_id: self.next_edge_id,
             journal_active: self.journal.is_some(),
+            generation: self.journal_generation,
         }
     }
 
     pub(crate) fn rollback_to_savepoint(&mut self, savepoint: GraphSavepoint) -> Result<()> {
         if savepoint.journal_active {
+            if savepoint.generation != self.journal_generation {
+                return Err(Error::new(
+                    "savepoint is no longer valid; its transaction state has changed",
+                ));
+            }
             let Some(journal) = self.journal.as_mut() else {
                 return Err(Error::new(
                     "savepoint is no longer valid; it has already been rolled back",

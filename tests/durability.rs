@@ -355,6 +355,30 @@ fn savepoints_are_bound_to_their_transaction_and_position() {
 }
 
 #[test]
+fn savepoints_are_invalid_after_the_journal_is_reused() {
+    let mut db = Database::new();
+    let mut transaction = db.begin();
+
+    let clean = transaction.savepoint().unwrap();
+    transaction.execute("CREATE (:A)").unwrap();
+    let after_a = transaction.savepoint().unwrap();
+    transaction.rollback_to(clean).unwrap();
+
+    transaction.execute("CREATE (:B)").unwrap();
+    assert!(transaction.rollback_to(after_a).is_err());
+
+    transaction.rollback_to(clean).unwrap();
+    transaction.execute("CREATE (:C)").unwrap();
+    transaction.commit().unwrap();
+
+    assert_eq!(db.graph().node_count(), 1);
+    assert_eq!(
+        scalar(&mut db, "MATCH (n:C) RETURN count(*)"),
+        Value::Int(1)
+    );
+}
+
+#[test]
 fn savepoint_rollback_is_reflected_in_the_wal() {
     let directory = TempDirectory::new();
 
