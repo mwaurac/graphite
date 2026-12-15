@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 
 const WAL_HEADER: &[u8] = b"GRAPHITE-WAL-1\n";
 const SNAPSHOT_HEADER_PREFIX: &str = "// graphite-snapshot seq=";
+const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 const MAX_RECORD_SIZE: u64 = 64 * 1024 * 1024;
 
 pub const SNAPSHOT_FILE: &str = "snapshot.gql";
@@ -190,17 +191,76 @@ pub fn read_snapshot(directory: &Path) -> Result<Option<(u64, String)>> {
         }
     };
 
+    let (first_line, body) = match content.find('\n') {
+        Some(end) => (&content[..end], &content[end + 1..]),
+        None => (content.as_str(), ""),
+    };
+
     let mut sequence = 0;
-    if let Some(first) = content.lines().next() {
-        if let Some(rest) = first.strip_prefix(SNAPSHOT_HEADER_PREFIX) {
-            let value = rest.split_whitespace().next().unwrap_or("0");
-            sequence = value.parse::<u64>().map_err(|_| {
-                Error::new(format!(
-                    "snapshot `{}` has an invalid sequence number `{value}`",
-                    path.display()
-                ))
-            })?;
+    let mut recognized_header = false;
+    if let Some(rest) = first_line.strip_prefix(SNAPSHOT_HEADER_PREFIX) {
+        recognized_header = true;
+        let mut fields = rest.split_whitespace();
+        let value = fields.next().unwrap_or("0");
+        sequence = value.parse::<u64>().map_err(|_| {
+            Error::new(format!(
+                "snapshot `{}` has an invalid sequence number `{value}`",
+                path.display()
+            ))
+        })?;
+
+        let mut format = None;
+        let mut checksum = None;
+        for field in fields {
+            if let Some(value) = field.strip_prefix("format=") {
+                format = Some(value.parse::<u32>().map_err(|_| {
+                    Error::new(format!(
+                        "snapshot `{}` has an invalid format version `{value}`",
+                        path.display()
+                    ))
+                })?);
+            } else if let Some(value) = field.strip_prefix("crc32=") {
+                checksum = Some(u32::from_str_radix(value, 16).map_err(|_| {
+                    Error::new(format!(
+                        "snapshot `{}` has an invalid checksum `{value}`",
+                        path.display()
+                    ))
+                })?);
+            }
         }
+
+        match format {
+            // Snapshots written before format versioning have no checksum.
+            None => {}
+            Some(SNAPSHOT_FORMAT_VERSION) => {
+                let checksum = checksum.ok_or_else(|| {
+                    Error::new(format!(
+                        "snapshot `{}` is missing its checksum",
+                        path.display()
+                    ))
+                })?;
+                let actual = crc32_parts(&[&sequence.to_le_bytes(), body.as_bytes()]);
+                if actual != checksum {
+                    return Err(Error::new(format!(
+                        "snapshot `{}` failed its checksum (expected {checksum:08x}, found {actual:08x})",
+                        path.display()
+                    )));
+                }
+            }
+            Some(version) => {
+                return Err(Error::new(format!(
+                    "snapshot `{}` uses unsupported format version {version}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    if !recognized_header {
+        return Err(Error::new(format!(
+            "snapshot `{}` is missing its Graphite snapshot header",
+            path.display()
+        )));
     }
 
     Ok(Some((sequence, content)))
@@ -314,7 +374,10 @@ pub fn write_snapshot(directory: &Path, sequence: u64, graph_script: &str) -> Re
     let path = directory.join(SNAPSHOT_FILE);
     let temporary = directory.join("snapshot.gql.tmp");
 
-    let mut content = format!("{SNAPSHOT_HEADER_PREFIX}{sequence}\n");
+    let checksum = crc32_parts(&[&sequence.to_le_bytes(), graph_script.as_bytes()]);
+    let mut content = format!(
+        "{SNAPSHOT_HEADER_PREFIX}{sequence} format={SNAPSHOT_FORMAT_VERSION} crc32={checksum:08x}\n"
+    );
     content.push_str(graph_script);
 
     let mut file = File::create(&temporary).map_err(|error| {
@@ -508,6 +571,62 @@ mod tests {
         let (sequence, content) = read_snapshot(&directory.0).unwrap().unwrap();
         assert_eq!(sequence, 42);
         assert!(content.contains("CREATE (:A);"));
+        assert!(content.contains("format=1"));
+        assert!(content.contains("crc32="));
+    }
+
+    #[test]
+    fn rejects_a_snapshot_with_a_corrupt_checksum() {
+        let directory = TempDirectory::new();
+        write_snapshot(&directory.0, 7, "CREATE (:A);").unwrap();
+
+        let path = directory.0.join(SNAPSHOT_FILE);
+        let content = fs::read_to_string(&path).unwrap();
+        fs::write(&path, content.replace("CREATE (:A);", "CREATE (:B);")).unwrap();
+
+        let error = read_snapshot(&directory.0).unwrap_err();
+        assert!(error.message.contains("checksum"));
+    }
+
+    #[test]
+    fn reads_legacy_snapshots_without_a_checksum() {
+        let directory = TempDirectory::new();
+        fs::create_dir_all(&directory.0).unwrap();
+        fs::write(
+            directory.0.join(SNAPSHOT_FILE),
+            "// graphite-snapshot seq=3\n// Graphite snapshot\nCREATE (:A);\n",
+        )
+        .unwrap();
+
+        let (sequence, content) = read_snapshot(&directory.0).unwrap().unwrap();
+        assert_eq!(sequence, 3);
+        assert!(content.contains("CREATE (:A);"));
+    }
+
+    #[test]
+    fn rejects_an_unsupported_snapshot_format() {
+        let directory = TempDirectory::new();
+        fs::create_dir_all(&directory.0).unwrap();
+        fs::write(
+            directory.0.join(SNAPSHOT_FILE),
+            "// graphite-snapshot seq=3 format=2\nCREATE (:A);\n",
+        )
+        .unwrap();
+
+        let error = read_snapshot(&directory.0).unwrap_err();
+        assert!(error.message.contains("unsupported format version 2"));
+    }
+
+    #[test]
+    fn rejects_a_snapshot_without_a_header() {
+        let directory = TempDirectory::new();
+        fs::create_dir_all(&directory.0).unwrap();
+        fs::write(directory.0.join(SNAPSHOT_FILE), "CREATE (:A);\n").unwrap();
+
+        let error = read_snapshot(&directory.0).unwrap_err();
+        assert!(error
+            .message
+            .contains("missing its Graphite snapshot header"));
     }
 
     #[test]

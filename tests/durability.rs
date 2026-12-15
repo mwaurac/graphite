@@ -410,6 +410,27 @@ fn savepoint_rollback_is_reflected_in_the_wal() {
 }
 
 #[test]
+fn a_corrupt_snapshot_is_rejected_when_reopening() {
+    let directory = TempDirectory::new();
+
+    {
+        let mut db = Database::open(&directory.0).unwrap();
+        db.execute(r#"CREATE (:A {name: "original"})"#).unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    let content = fs::read_to_string(directory.snapshot()).unwrap();
+    fs::write(
+        directory.snapshot(),
+        content.replace("\"original\"", "\"tampered\""),
+    )
+    .unwrap();
+
+    let error = Database::open(&directory.0).unwrap_err();
+    assert!(error.message.contains("checksum"));
+}
+
+#[test]
 fn a_database_directory_is_locked_while_open() {
     let directory = TempDirectory::new();
     let db = Database::open(&directory.0).unwrap();
