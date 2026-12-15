@@ -42,6 +42,9 @@ Milestone 2a adds:
 10. **Savepoints.** A transaction can mark a point with `Transaction::savepoint`,
     roll back to it with `rollback_to`, and continue. This also recovers a
     transaction after a failed statement.
+11. **Snapshot checksums and format versioning.** New snapshots record a format
+    version and CRC32 of the sequence plus script body. A corrupt or unrecognised
+    snapshot is rejected instead of being silently replayed.
 
 The language, graph model, and query results are unchanged.
 
@@ -104,18 +107,23 @@ data/social/
   wal.log           append-only records for commits after the snapshot
 ```
 
-`snapshot.gql` begins with a comment that stores the sequence:
+`snapshot.gql` begins with a comment that stores the sequence, format version, and
+checksum:
 
 ```cypher
-// graphite-snapshot seq=42
+// graphite-snapshot seq=42 format=1 crc32=1a2b3c4d
 // Graphite snapshot
 CREATE (:Person {name: "Alice"});
 ...
 ```
 
+The checksum covers the sequence number and the script body after the header. A
+missing or mismatched checksum is a startup error. Snapshots written before
+format versioning (with only `// graphite-snapshot seq=N`) are still accepted and
+verified by parsing, but files without a snapshot header are rejected.
+
 The snapshot body is still a normal Graphite script, so it remains inspectable
-and importable. Older snapshots without the sequence comment are treated as
-sequence `0`.
+and importable.
 
 ### WAL record format
 
@@ -236,13 +244,17 @@ silently running unprotected.
 - Writing after reopening a checkpointed database appends to the WAL correctly.
 - A torn WAL tail is ignored.
 - A corrupt WAL header is rejected.
+- A corrupt snapshot checksum is rejected when reopening.
+- Legacy snapshots without a format version still load.
+- Snapshot files without a header or with an unknown format are rejected.
 - Reopening compacts the WAL and preserves the snapshot sequence.
 - A database directory cannot be opened twice while a handle is alive.
 - The lock is released when the handle is dropped.
 
 `src/storage.rs` unit tests cover WAL round-trips, appending after reopening an
 existing log, torn tails, header repair, checksum corruption, snapshot sequence
-parsing, checkpoint truncation, and directory locking. `tests/cli.rs` adds
+parsing, snapshot checksum and format validation, checkpoint truncation, and
+directory locking. `tests/cli.rs` adds
 persistent CLI round-trips and checks that a failed CLI query does not persist
 partial writes.
 
@@ -264,10 +276,10 @@ These are deliberate cuts for this slice, not accidental omissions:
 - **Exclusive advisory locking only.** The lock excludes concurrent readers as
   well as writers, and it relies on programs cooperating with the lock. There is
   no read-only or shared-lock mode yet.
-- **No CRC protection for snapshots.** Snapshot corruption is detected only when
-  the script fails to parse or execute.
-- **No format version migration.** Snapshot and WAL formats are versioned by
-  convention only.
+- **No snapshot encryption or authentication.** CRC32 detects accidental
+  corruption, not deliberate tampering.
+- **No migration tooling between format versions.** New snapshots carry a format
+  version, and unknown versions are rejected, but there is no upgrade path yet.
 - **`fsync` of a directory is Unix-oriented.** The implementation targets macOS
   and Linux.
 
@@ -315,9 +327,9 @@ In priority order:
 3. **Constraints and unique indexes**, especially uniqueness on a chosen identity
    property.
 4. **Parameterised queries**, then property indexes and `EXPLAIN`.
-5. **Snapshot checksums and format versioning**, then migration tests.
-6. **Read-only/shared locking, multi-process server mode, and MVCC** after the
+5. **Read-only/shared locking, multi-process server mode, and MVCC** after the
    single-node storage layer is efficient.
+6. **Format-migration tooling** for future snapshot and WAL versions.
 
 ---
 
@@ -328,6 +340,6 @@ recovery, and a transaction API as the top four recommendations. This slice
 implements the single-process versions of all four, adds an exclusive directory
 lock so separate processes cannot corrupt the same WAL, replaced whole-graph
 transaction copies with an undo journal, added a WAL-size/record checkpoint
-policy, and added intra-transaction savepoints. The remaining top gap is
-**incremental online checkpointing**, followed by constraints and semantic
-validation.
+policy, added intra-transaction savepoints, and added snapshot checksums and
+format versioning. The remaining top gap is **incremental online checkpointing**,
+followed by constraints and semantic validation.

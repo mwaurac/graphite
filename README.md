@@ -202,7 +202,8 @@ The directory contains `snapshot.gql` and `wal.log`. Each committed transaction
 is appended to the WAL and `fsync`ed before the commit returns. On startup the
 snapshot is loaded, valid WAL records are replayed, and the database checkpoints.
 A torn final WAL record is ignored, so an interrupted write is treated as a
-transaction that never committed.
+transaction that never committed. The snapshot header records its sequence,
+format version, and CRC32; a corrupt snapshot is rejected rather than loaded.
 
 Every `Database::execute` call is atomic: if any statement fails, none of that
 call's changes are applied. For larger units of work, use an explicit transaction:
@@ -314,8 +315,8 @@ Implemented:
 - REPL with multiline input, scripts, single-query execution, and library API
 - Atomic scripts, explicit commit/rollback transactions, savepoints, and
   aborted-transaction protection
-- A checksummed write-ahead log, atomic snapshot checkpoints, and torn-tail crash
-  recovery
+- A checksummed write-ahead log, checksummed and versioned snapshots, atomic
+  checkpoints, and torn-tail crash recovery
 - An exclusive process lock on each persistent database directory
 - Persistent database directories and snapshot save/load using the query language
   as the file format
